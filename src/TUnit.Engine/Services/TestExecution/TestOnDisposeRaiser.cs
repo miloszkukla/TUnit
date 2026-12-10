@@ -25,7 +25,43 @@ internal static class TestOnDisposeRaiser
             return;
         }
 
-        foreach (var invocation in onDispose?.InvocationList ?? [])
+        try
+        {
+            if (onDispose is not null)
+            {
+                await InvokeHandlersAsync(test, onDispose, logger, "OnDispose").ConfigureAwait(false);
+            }
+            // Tests bypassing the coordinator have no tracked graph to release. Release their row
+            // scopes here; the coordinator dispatches these after its depth-ordered graph cleanup.
+            if (disposeDataRow && test.Context.InternalEventsIfCreated?.DataRowScopes is { } scopes)
+            {
+                if (await scopes.CompleteAsync().ConfigureAwait(false) is { } exceptions)
+                {
+                    foreach (var exception in exceptions)
+                    {
+                        await logger.LogErrorAsync($"Error during row cleanup for {test.TestId}: {exception}").ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (disposeDataRow)
+            {
+                await CompleteRegistrationAsync(test, logger).ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal static ValueTask CompleteRegistrationAsync(AbstractExecutableTest test, TUnitFrameworkLogger logger)
+    {
+        if (test.Context.TakeRegistrationCleanup() is not { } cleanup) return default;
+        return InvokeHandlersAsync(test, cleanup, logger, "registration cleanup");
+    }
+
+    private static async ValueTask InvokeHandlersAsync(AbstractExecutableTest test, AsyncEvent<TestContext> handlers, TUnitFrameworkLogger logger, string phase)
+    {
+        foreach (var invocation in handlers.InvocationList)
         {
             try
             {
@@ -36,19 +72,7 @@ internal static class TestOnDisposeRaiser
 #if NET
                 TUnitActivitySource.RecordException(System.Diagnostics.Activity.Current, disposeEx);
 #endif
-                await logger.LogErrorAsync($"Error during OnDispose for {test.TestId}: {disposeEx}").ConfigureAwait(false);
-            }
-        }
-        // Tests bypassing the coordinator have no tracked graph to release. Release their row
-        // scopes here; the coordinator dispatches these after its depth-ordered graph cleanup.
-        if (disposeDataRow && test.Context.InternalEventsIfCreated?.DataRowScopes is { } scopes)
-        {
-            if (await scopes.CompleteAsync().ConfigureAwait(false) is { } exceptions)
-            {
-                foreach (var exception in exceptions)
-                {
-                    await logger.LogErrorAsync($"Error during row cleanup for {test.TestId}: {exception}").ConfigureAwait(false);
-                }
+                await logger.LogErrorAsync($"Error during {phase} for {test.TestId}: {disposeEx}").ConfigureAwait(false);
             }
         }
     }

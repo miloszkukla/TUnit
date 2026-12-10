@@ -1,6 +1,7 @@
 using System.Linq;
 using TUnit.Core;
 using TUnit.Core.Exceptions;
+using TUnit.Core.Interfaces;
 using TUnit.Core.Logging;
 using TUnit.Core.Settings;
 using TUnit.Core.Tracking;
@@ -145,7 +146,7 @@ internal sealed class TestCoordinator : ITestCoordinator
                     // ExecutionContext is still in effect when CreateInstanceAsync runs the constructor.
                     test.Context.ClassContext.RestoreExecutionContext();
 
-                    test.Context.Metadata.TestDetails.ClassInstance = await test.CreateInstanceAsync().ConfigureAwait(false);
+                    test.Context.Metadata.TestDetails.ClassInstance = await CreateAttemptInstanceAsync(test).ConfigureAwait(false);
 
                     // Drop the cached eligible-objects list so any later consumer rebuilds it with the new ClassInstance included — the initial list was built before the instance existed.
                     test.Context.CachedEligibleEventObjects = null;
@@ -156,17 +157,13 @@ internal sealed class TestCoordinator : ITestCoordinator
                     if (test.Context.Metadata.TestDetails.ClassInstance is SkippedTestInstance ||
                         !string.IsNullOrEmpty(test.Context.SkipReason))
                     {
-                        _stateManager.MarkSkipped(test, test.Context.SkipReason ?? "Test was skipped");
-
-                        await _eventReceiverOrchestrator.InvokeTestSkippedEventReceiversAsync(test.Context, cancellationToken).ConfigureAwait(false);
-
-                        await _eventReceiverOrchestrator.InvokeTestEndEventReceiversAsync(test.Context, cancellationToken).ConfigureAwait(false);
+                        await SkipAfterConstructionAsync(test, cancellationToken).ConfigureAwait(false);
                     }
                     else
                     {
                         try
                         {
-                            _testInitializer.PrepareTest(test);
+                            await _testInitializer.PrepareTestAsync(test).ConfigureAwait(false);
                             test.Context.RestoreExecutionContext();
                             var testTimeout = ResolveAndPropagateTestTimeout(test);
                             await _testExecutor.ExecuteAsync(test, _testInitializer, cancellationToken, testTimeout).ConfigureAwait(false);
@@ -222,26 +219,31 @@ internal sealed class TestCoordinator : ITestCoordinator
                 }
             }
 
-            // Once per test, after its final attempt and on every skip or early-failure path, so objects
-            // that every attempt reuses stay alive until the test is done with them (#7205).
-            await TestOnDisposeRaiser.RaiseOnceAsync(test, _logger, disposeDataRow: false).ConfigureAwait(false);
-
-            // Stay null on the success path — materializing the list only when something actually fails
-            // saves ~56 bytes per passing test (and passing is the overwhelming majority).
-            test.Context.StopHoldingSharedReferences();
             List<Exception>? cleanupExceptions = null;
-
-            // Release roots before their dependencies. Scope cleanup is invoked at the resolved
-            // object's graph depth by the tracker; completion catches untracked scopes.
-            var trackingExceptions = await _objectTracker.UntrackObjects(test.Context).ConfigureAwait(false);
-            if (trackingExceptions is { Count: > 0 })
+            try
             {
-                (cleanupExceptions ??= []).AddRange(trackingExceptions);
+                // Once per test, after its final attempt and on every skip or early-failure path, so objects
+                // that every attempt reuses stay alive until the test is done with them (#7205).
+                await TestOnDisposeRaiser.RaiseOnceAsync(test, _logger, disposeDataRow: false).ConfigureAwait(false);
+
+                test.Context.StopHoldingSharedReferences();
+
+                // Release roots before their dependencies. Scope cleanup is invoked at the resolved
+                // object's graph depth by the tracker; completion catches untracked scopes.
+                var trackingExceptions = await _objectTracker.UntrackObjects(test.Context).ConfigureAwait(false);
+                if (trackingExceptions is { Count: > 0 })
+                {
+                    (cleanupExceptions ??= []).AddRange(trackingExceptions);
+                }
+
+                if (test.Context.InternalEventsIfCreated?.DataRowScopes is { } scopes)
+                {
+                    cleanupExceptions = await scopes.CompleteAsync(cleanupExceptions).ConfigureAwait(false);
+                }
             }
-
-            if (test.Context.InternalEventsIfCreated?.DataRowScopes is { } scopes)
+            finally
             {
-                cleanupExceptions = await scopes.CompleteAsync(cleanupExceptions).ConfigureAwait(false);
+                await TestOnDisposeRaiser.CompleteRegistrationAsync(test, _logger).ConfigureAwait(false);
             }
 
 #if NET
@@ -416,7 +418,7 @@ internal sealed class TestCoordinator : ITestCoordinator
         // in effect when CreateInstanceAsync runs the constructor.
         test.Context.ClassContext.RestoreExecutionContext();
 
-        test.Context.Metadata.TestDetails.ClassInstance = await test.CreateInstanceAsync().ConfigureAwait(false);
+        test.Context.Metadata.TestDetails.ClassInstance = await CreateAttemptInstanceAsync(test).ConfigureAwait(false);
 
         // Drop the cached eligible-objects list so any later consumer rebuilds it with the new ClassInstance included — the initial list was built before the instance existed.
         test.Context.CachedEligibleEventObjects = null;
@@ -427,18 +429,14 @@ internal sealed class TestCoordinator : ITestCoordinator
         if (test.Context.Metadata.TestDetails.ClassInstance is SkippedTestInstance ||
             !string.IsNullOrEmpty(test.Context.SkipReason))
         {
-            _stateManager.MarkSkipped(test, test.Context.SkipReason ?? "Test was skipped");
-
-            await _eventReceiverOrchestrator.InvokeTestSkippedEventReceiversAsync(test.Context, cancellationToken).ConfigureAwait(false);
-
-            await _eventReceiverOrchestrator.InvokeTestEndEventReceiversAsync(test.Context, cancellationToken).ConfigureAwait(false);
+            await SkipAfterConstructionAsync(test, cancellationToken).ConfigureAwait(false);
 
             return;
         }
 
         try
         {
-            _testInitializer.PrepareTest(test);
+            await _testInitializer.PrepareTestAsync(test).ConfigureAwait(false);
             test.Context.RestoreExecutionContext();
             var testTimeout = ResolveAndPropagateTestTimeout(test);
             await _testExecutor.ExecuteAsync(test, _testInitializer, cancellationToken, testTimeout).ConfigureAwait(false);
@@ -446,6 +444,44 @@ internal sealed class TestCoordinator : ITestCoordinator
         finally
         {
             await DisposeTestInstanceWithSpanAsync(test).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask SkipAfterConstructionAsync(AbstractExecutableTest test, CancellationToken cancellationToken)
+    {
+        try
+        {
+            _stateManager.MarkSkipped(test, test.Context.SkipReason ?? "Test was skipped");
+            await _eventReceiverOrchestrator.InvokeTestSkippedEventReceiversAsync(test.Context, cancellationToken).ConfigureAwait(false);
+            await _eventReceiverOrchestrator.InvokeTestEndEventReceiversAsync(test.Context, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (test.Context.Metadata.TestDetails.ClassInstance is not (SkippedTestInstance or PlaceholderInstance or null))
+            {
+                await DisposeTestInstanceWithSpanAsync(test).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private Task<object> CreateAttemptInstanceAsync(AbstractExecutableTest test) =>
+        test.Context.InternalDiscoveredTest?.TestExecutor is ITestInstanceExecutor
+            ? CreateWithInstanceExecutorAsync(test)
+            : test.CreateInstanceAsync();
+
+    private async Task<object> CreateWithInstanceExecutorAsync(AbstractExecutableTest test)
+    {
+        var details = test.Context.Metadata.TestDetails;
+        // A previous attempt's disposed fixture must never be mistaken for this attempt's.
+        details.ClassInstance = PlaceholderInstance.Instance;
+        try
+        {
+            return await test.CreateInstanceAsync().ConfigureAwait(false);
+        }
+        catch when (details.ClassInstance is not (PlaceholderInstance or SkippedTestInstance or null))
+        {
+            await DisposeTestInstanceWithSpanAsync(test).ConfigureAwait(false);
+            throw;
         }
     }
 
